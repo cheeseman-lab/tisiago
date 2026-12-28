@@ -75,9 +75,8 @@ def _onesided_plus(x):
     total = jnp.cumsum(jnp.pad(x, [(0, 0), (pad + 1, pad)]), axis=-1)  # total[pad + k] = sum x[:k]
 
     def window(lo):  # sum of x[i + lo : i + lo + w] for every i, as a function of w
-        return (
-            lambda w: total[..., pad + lo + w : pad + lo + w + n]
-            - total[..., pad + lo : pad + lo + n]
+        return lambda w: (
+            total[..., pad + lo + w : pad + lo + w + n] - total[..., pad + lo : pad + lo + n]
         )
 
     def contrast(w):

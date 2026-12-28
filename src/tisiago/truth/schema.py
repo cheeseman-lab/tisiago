@@ -18,6 +18,9 @@ CODON_CLASSES = ("AUG", "AAG", "AGG", "other_near_cognate", "non_cognate")
 REGIONS = ("utr5", "annotated", "cds_inframe", "cds_outframe", "other")
 IN_CDS = ("cds_inframe", "cds_outframe")
 NEAR_COGNATES = frozenset({"CTG", "GTG", "TTG", "AAG", "ACG", "AGG", "ATA", "ATC", "ATT"})
+START_CODONS = frozenset({"ATG", *NEAR_COGNATES})
+STOP_CODONS = frozenset({"TAA", "TAG", "TGA"})
+BASE_CHARS = np.array(["A", "C", "G", "T", "N"])
 STRANDS = ("+", "-")
 SPLITS = {"chr7": "val", "chr8": "test", "chr9": "test"}
 LINE_GROUPS = {"RPE1": "RPE1"}
@@ -165,9 +168,9 @@ def split_of(chrom: str) -> str:
 
 
 def line_of(condition: str) -> str:
-    """Leave-one-line-out group of a condition (RPE1 states are one group)."""
+    """Leave-one-line-out group of a condition (prefix before ``_``; RPE1 states are one group)."""
     head = str(condition).split("_", 1)[0]
-    return LINE_GROUPS.get(head, str(condition))
+    return LINE_GROUPS.get(head, head)
 
 
 def tag_regions(starts: pd.DataFrame, annotation: pd.DataFrame) -> pd.DataFrame:

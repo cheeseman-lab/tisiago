@@ -32,7 +32,7 @@ def gene_totals(track: np.ndarray, genes_in_window: pd.DataFrame, window_start: 
     out = np.zeros((len(genes_in_window), C), dtype=np.float64)
     starts = genes_in_window["start"].to_numpy() - window_start
     ends = genes_in_window["end"].to_numpy() - window_start
-    for i, (s, e) in enumerate(zip(starts, ends)):
+    for i, (s, e) in enumerate(zip(starts, ends, strict=True)):
         s, e = max(int(s), 0), min(int(e), S)
         if e > s:
             out[i] = track[s:e].sum(axis=0)

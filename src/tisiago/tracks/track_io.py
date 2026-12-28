@@ -9,12 +9,22 @@ from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 
-import pyBigWig
-
 from tisiago.tracks.psite import psite, rna_end5
 from tisiago.tracks.samples import load_samples, parse_para
 
 STRANDS = {"+": "plus", "-": "minus"}
+
+
+def require_pybigwig():
+    """Lazily import ``pyBigWig`` so base CPU imports succeed without the ``tracks`` extra."""
+    try:
+        import pyBigWig
+    except ImportError as exc:
+        raise ImportError(
+            "pyBigWig is required for bigWig I/O; install the tracks extra "
+            "(`uv pip install -e '.[tracks]'`)."
+        ) from exc
+    return pyBigWig
 
 
 def track_prefix(out_dir: str | Path, condition: str, library: str, rep: int | str) -> Path:
@@ -46,7 +56,7 @@ def write_bigwigs(
     prefix.parent.mkdir(parents=True, exist_ok=True)
     total = 0
     for strand, name in STRANDS.items():
-        bw = pyBigWig.open(str(prefix.with_name(f"{prefix.name}.{name}.bw")), "w")
+        bw = require_pybigwig().open(str(prefix.with_name(f"{prefix.name}.{name}.bw")), "w")
         bw.addHeader(chrom_sizes)
         for chrom, size in chrom_sizes:
             counter = counts.get((chrom, strand))
@@ -65,7 +75,7 @@ def write_bigwigs(
 def read_bigwig_counts(path: str | Path) -> dict[str, Counter]:
     """Read a 1-bp bigWig back into per-chromosome position counters."""
     result: dict[str, Counter] = {}
-    bw = pyBigWig.open(str(path))
+    bw = require_pybigwig().open(str(path))
     try:
         for chrom in bw.chroms():
             counter = Counter()

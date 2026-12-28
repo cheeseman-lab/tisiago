@@ -198,9 +198,11 @@ def test_codon_bins_follow_a_cds_start_off_the_3nt_grid():
     rows = library_rows(units, {"rep1": rep1, "rep2": rep2, "m": pred}, "tis", min_reads=1)
     codon = next(r for r in rows if r["scale"] == "codon")
     expected = np.median(
-        [pearson(bin_sums(p, 3, 1), bin_sums(t, 3, 1)) for p, t in zip(pred, rep2)]
+        [pearson(bin_sums(p, 3, 1), bin_sums(t, 3, 1)) for p, t in zip(pred, rep2, strict=True)]
     )
-    on_grid = np.median([pearson(bin_sums(p, 3), bin_sums(t, 3)) for p, t in zip(pred, rep2)])
+    on_grid = np.median(
+        [pearson(bin_sums(p, 3), bin_sums(t, 3)) for p, t in zip(pred, rep2, strict=True)]
+    )
     assert codon["value"] == pytest.approx(expected)
     assert codon["value"] != pytest.approx(on_grid)
 

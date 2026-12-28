@@ -61,8 +61,8 @@ def test_nullable_boolean_and_object_bool_match_plain_bool():
 
     genes_object = pd.DataFrame(
         [
-            ("HeLa", "chr1", 10, 20, "+", bool(True)),
-            ("HeLa", "chr1", 25, 30, "+", bool(False)),
+            ("HeLa", "chr1", 10, 20, "+", True),
+            ("HeLa", "chr1", 25, 30, "+", False),
         ],
         columns=["condition", "chrom", "start", "end", "strand", "expressed"],
     )

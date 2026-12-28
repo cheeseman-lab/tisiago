@@ -7,10 +7,15 @@ build/
 .eggs/
 *.egg
 .ipynb_checkpoints/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
 .env
 .venv/
 *.log
 .DS_Store
+._*
+
 # data + generated artifacts (manifest, embedding store, FASTA, parts)
 data/
 store/
@@ -23,17 +28,16 @@ store/
 *.out
 *.err
 
+# pre-organized repo-local runtime & temp directories (preserved locally, never committed)
+work/
+tmp/
+.cache/
+
 # pre-cleanup scratch (tracked history in tag archive/pre-cleanup-2026-11-12)
 autoresearch/
 .superpowers/
 .worktrees/
 
-# local experiment outputs
-runs_phase34/
-
 # Slurm logs land here (directory kept so --output=logs/... works in fresh clones)
 logs/*
 !logs/.gitkeep
-
-# uv / tool caches
-.cache/

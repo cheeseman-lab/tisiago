@@ -15,7 +15,7 @@ def reverse_complement(sequence: str) -> str:
     return sequence.translate(_COMPLEMENT)[::-1]
 
 
-def fetch_genomic_window(fasta: "Fasta", chrom: str, start: int, length: int, strand: str) -> str:
+def fetch_genomic_window(fasta: Fasta, chrom: str, start: int, length: int, strand: str) -> str:
     """Fetch a fixed genomic window, padding overruns and orienting it 5′→3′."""
     if strand not in {"+", "-"}:
         raise ValueError(f"invalid strand: {strand!r}")
@@ -27,7 +27,7 @@ def fetch_genomic_window(fasta: "Fasta", chrom: str, start: int, length: int, st
     return reverse_complement(sequence) if strand == "-" else sequence
 
 
-def spliced_transcript_sequence(fasta: "Fasta", model: dict) -> str:
+def spliced_transcript_sequence(fasta: Fasta, model: dict) -> str:
     """Build an exon-spliced transcript sequence in biological 5′→3′ orientation."""
     strand = model["strand"]
     if strand not in {"+", "-"}:

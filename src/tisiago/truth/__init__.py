@@ -3,6 +3,7 @@
 from tisiago.truth.load import (
     ANNOTATION_COLUMN_MAP,
     RELEASE_COLUMN_MAP,
+    TISATLAS_COLUMN_MAP,
     load_annotation,
     load_truth,
     summarize_truth,
@@ -21,6 +22,7 @@ __all__ = [
     "CODON_CLASSES",
     "REGIONS",
     "RELEASE_COLUMN_MAP",
+    "TISATLAS_COLUMN_MAP",
     "TRUTH_COLUMNS",
     "codon_class",
     "load_annotation",

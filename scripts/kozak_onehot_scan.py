@@ -22,7 +22,7 @@ from pyfaidx import Fasta
 
 # base -> index 0..3 (A,C,G,T), everything else -> 4 (ignored / all-zero one-hot row)
 _LUT = np.full(256, 4, dtype=np.uint8)
-for _b, _i in zip(b"ACGT", (0, 1, 2, 3)):
+for _b, _i in zip(b"ACGT", (0, 1, 2, 3), strict=True):
     _LUT[_b] = _i
     _LUT[ord(chr(_b).lower())] = _i
 # complement in index space: A<->T (0<->3), C<->G (1<->2), N stays 4
@@ -66,7 +66,7 @@ def _self_check(m: pd.DataFrame, out: np.ndarray, half: int) -> float:
     dec = np.where(has, bases[idx], "N")
     decoded = ["".join(r) for r in dec]
     cod = m.codon.str.upper().values
-    return float(np.mean([d == c for d, c in zip(decoded, cod)]))
+    return float(np.mean([d == c for d, c in zip(decoded, cod, strict=True)]))
 
 
 def main() -> None:

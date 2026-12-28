@@ -49,12 +49,11 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import pyBigWig
 
 from tisiago.tracks.data import iterate, rna_depth_scale
 from tisiago.tracks.psite import RIBOTISH_MINUS_SHIFT
 from tisiago.tracks.targets import STRAND_FILES, rnacond_layout
-from tisiago.tracks.track_io import track_prefix
+from tisiago.tracks.track_io import require_pybigwig, track_prefix
 from tisiago.tracks.windows import merge_spans
 
 LIBRARIES = ("tis", "chx")
@@ -119,7 +118,7 @@ def region_counts(
 ) -> dict[str, Counter]:
     """Counts of a 1-bp bigWig at file positions ``p`` with ``p - shift`` in ``region``."""
     result: dict[str, Counter] = {}
-    bw = pyBigWig.open(str(bw_path))
+    bw = require_pybigwig().open(str(bw_path))
     if bw is None:
         raise FileNotFoundError(bw_path)
     try:
@@ -166,7 +165,7 @@ def replicate_fractions(
 
 def chrom_sizes_of(bw_path: str | Path) -> list[tuple[str, int]]:
     """Header chromosome sizes of a bigWig, in header order."""
-    bw = pyBigWig.open(str(bw_path))
+    bw = require_pybigwig().open(str(bw_path))
     if bw is None:
         raise FileNotFoundError(bw_path)
     try:
@@ -307,7 +306,9 @@ def predict_condition(
                 for library in LIBRARIES:
                     for strand, name in STRAND_FILES.items():
                         prefix = pooled_prefix(float_dir, condition, library)
-                        bw = pyBigWig.open(str(prefix.with_name(f"{prefix.name}.{name}.bw")))
+                        bw = require_pybigwig().open(
+                            str(prefix.with_name(f"{prefix.name}.{name}.bw"))
+                        )
                         readers[(library, strand)] = (bw, bw.chroms())
                 for i, row in enumerate(windows.itertuples()):
                     lo, hi = spans[i]
@@ -391,7 +392,7 @@ def predict_condition(
             for strand, name in STRAND_FILES.items():
                 path = prefix.with_name(f"{prefix.name}.{name}.bw")
                 files.setdefault(library, {})[strand] = path.name
-                bw = pyBigWig.open(str(path), "w")
+                bw = require_pybigwig().open(str(path), "w")
                 bw.addHeader(sizes)
                 writers[(library, rep, strand)] = bw
     written = {lib: [0.0] * (1 if pooled_only else len(REPS)) for lib in LIBRARIES}

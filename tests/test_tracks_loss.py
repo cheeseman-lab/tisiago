@@ -155,7 +155,11 @@ def _local_reference(pred, target, mask, channels, block):
                 if t.sum() <= 0:
                     continue
                 qt, qp = t / t.sum(), p / max(p.sum(), 1e-7)
-                kl = sum(a * (np.log(a) - np.log(max(q, 1e-7))) for a, q in zip(qt, qp) if a > 0)
+                kl = sum(
+                    a * (np.log(a) - np.log(max(q, 1e-7)))
+                    for a, q in zip(qt, qp, strict=True)
+                    if a > 0
+                )
                 num, den = num + t.sum() * kl, den + t.sum()
     return num / den if den else 0.0
 

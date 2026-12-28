@@ -145,3 +145,32 @@ def test_summarize_truth_counts():
     k562 = summary[(summary.condition == "K562") & (summary.n > 0)]
     got = set(zip(k562.codon_class, k562.region, k562.reproducible, k562.n, strict=True))
     assert got == {("AUG", "annotated", True, 2), ("other_near_cognate", "utr5", False, 1)}
+
+
+def test_load_truth_auto_detects_tisatlas_handoff_schema():
+    df = pd.DataFrame(
+        {
+            "set": ["inhouse", "public_truth", "public_train_only"],
+            "condition": ["K562", "Huh7_SRP530258", "CM_GSE131650"],
+            "transcript_id": ["TP", "TM", "TP"],
+            "gene": ["GP", "GM", "GP"],
+            "chrom": ["chr7", "chr1", "chr7"],
+            "strand": ["+", "-", "+"],
+            "gpos": [105, 214, 101],
+            "tx_pos": [5, 5, 1],
+            "codon": ["ATG", "ATG", "CTG"],
+            "rep1": pd.array([True, True, pd.NA], dtype="boolean"),
+            "rep2": pd.array([True, False, pd.NA], dtype="boolean"),
+            "pause": pd.array([pd.NA, pd.NA, pd.NA], dtype="boolean"),
+            "view": ["confident", "candidate", "candidate"],
+        }
+    )
+    truth = load_truth(df, _transcripts(), exclude_sets=("public_train_only",))
+    assert len(truth) == 2
+    assert truth.condition.tolist() == ["K562", "Huh7_SRP530258"]
+    assert truth.line.tolist() == ["K562", "Huh7"]
+    assert truth.reproducible.tolist() == [True, False]
+    conf = load_truth(
+        df, _transcripts(), exclude_sets=("public_train_only",), view_filter="confident"
+    )
+    assert len(conf) == 1 and conf.loc[0, "condition"] == "K562"

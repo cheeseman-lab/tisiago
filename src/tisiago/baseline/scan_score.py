@@ -56,7 +56,7 @@ def score_shards(
         widths = [members[w].shape[1] for w in want]
         X = np.empty((int(keep.sum()), sum(widths)), dtype=np.float32)
         c = 0
-        for w, wid in zip(want, widths):
+        for w, wid in zip(want, widths, strict=True):
             X[:, c : c + wid] = members[w][keep]
             c += wid
         p[dst] = head["predict"](X)

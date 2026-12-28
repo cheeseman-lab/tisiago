@@ -1,0 +1,113 @@
+# Reference cell-state-conditioned 1-bp (TIS, CHX) architecture with unbiased whole-transcriptome
+# RNA-seq PCA conditioning (`pca16_sqrt`), learned stop codons, and zero CDS annotations at inference.
+name: tracks.spliced.flux.unbiased
+seed: 0
+cache: data/tracks/txcache/tisatlas_40c
+heldout:
+  - K562
+  - Huh7_SRP530258
+  - HBL-1_PRJNA647736
+  - MRC5_GSE252692
+  - neuron_GSE180240
+data:
+  crop: 4096
+  batch: 16
+  preload: true
+  anchor_frac: 0.5
+  jitter: 64
+  emb_drop_prob: 0.30
+  tis_target: pooled
+inputs:
+  - embedding
+  - rna
+  - onehot
+  - rna_onesided
+  - rna_onset
+  - rna_relative
+  - position_wald
+model:
+  trunk:
+    kind: phase_conv
+    hidden: 256
+    channels: 128
+    local_layers: 2
+    dilations: [3, 6, 12, 24, 48]
+    dropout: 0.05
+  chx_trunk:
+    kind: phase_conv
+    hidden: 256
+    channels: 128
+    local_layers: 1
+    dilations: [3, 6, 12, 24]
+    dropout: 0.05
+  tis_onehot:
+    width: 41
+    channels: 64
+    layers: 2
+    seq_gate: true
+  tis_sharpen:
+    width: 11
+    init: -0.5
+  tis_context:
+    kind: dilated
+    hidden: 256
+    channels: 128
+    dilations: [1, 2, 4, 8, 16, 32, 64, 128]
+  conditioning:
+    kind: cond_dipole
+    source: regulators
+    where: both
+    rank: 16
+    hidden: 64
+    tis_only: true
+  chx_flux:
+    mode: replace
+    stop_codons: learned
+    learned_hazard: true
+    stop_gradient_init: false
+    frame_kernel: 1
+    stop_onehot:
+      channels: 16
+      width: 9
+      layers: 2
+      init_scale: 0.10
+  tis:
+    kind: factorised
+    block: 1024
+    two_grids: true
+  chx:
+    kind: factorised
+    block: 1024
+    two_grids: true
+losses:
+  - kind: poisson
+    scope: sample
+    weight: 1.0
+  - kind: multinomial
+    scope: local
+    block: 1024
+    libraries: [tis, chx]
+    weight: 250.0
+  - kind: multinomial
+    scope: global
+    weight: 5.0
+  - kind: multinomial
+    scope: local
+    block: 32
+    libraries: [tis]
+    weight: 1020.8
+  - kind: multinomial
+    scope: local
+    block: 3
+    libraries: [tis]
+    weight: 971.5
+train:
+  steps: 30000
+  lr: 7.0e-4
+  warmup: 100
+  weight_decay: 1.0e-4
+  clip: 1.0
+  log_every: 5000
+eval:
+  min_bucket: 4096
+  max_length: 32768

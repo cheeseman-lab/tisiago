@@ -129,7 +129,7 @@ def test_iterate_loops_and_augments(world):
 def test_iterate_worker_error_raised_in_consumer(world, tmp_path):
     (tmp_path / "tracks" / "HeLa" / "tis_reppooled.plus.bw").unlink()
     it = iterate(world["windows"], **kwargs(world), seed=0, augment_examples=False)
-    with pytest.raises(Exception):
+    with pytest.raises((OSError, RuntimeError)):
         next(it)
 
 
@@ -152,7 +152,7 @@ def test_iterate_multi_worker_loop_and_error(world, tmp_path):
     it.close()
     (tmp_path / "tracks" / "HeLa" / "chx_reppooled.minus.bw").unlink()
     it = iterate(world["windows"], **kwargs(world), seed=0, augment_examples=False, workers=2)
-    with pytest.raises(Exception):
+    with pytest.raises((OSError, RuntimeError)):
         next(it)
 
 

@@ -102,7 +102,7 @@ def parse_gtf_exons(gtf_path: str, keep: set[str] | None = None) -> dict:
     return models
 
 
-def enumerate_transcript(tx: str, model: dict, fa) -> "pd.DataFrame":
+def enumerate_transcript(tx: str, model: dict, fa) -> pd.DataFrame:
     """Enumerate every codon of one transcript into a DataFrame.
 
     Args:
@@ -174,6 +174,7 @@ def main() -> None:
         zip(
             man.loc[man.label_tis == 1, "transcript_id"],
             man.loc[man.label_tis == 1, "mrna_index"],
+            strict=True,
         )
     )
 

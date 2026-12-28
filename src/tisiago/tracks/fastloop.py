@@ -247,6 +247,16 @@ def resolve_config(raw: Mapping) -> dict:
     leak = config["model"].get("tis_leak")
     if leak is not None and not isinstance(leak, Mapping):
         raise ValueError("model.tis_leak must be a mapping ({init: float})")
+    cond_cfg = config["model"].get("conditioning")
+    if cond_cfg is not None:
+        if not isinstance(cond_cfg, Mapping):
+            raise ValueError("model.conditioning must be a mapping")
+        if cond_cfg.get("kind", "film") not in ("film", "cond_lora", "cond_dipole"):
+            raise ValueError("model.conditioning.kind must be film, cond_lora or cond_dipole")
+        if cond_cfg.get("source", "regulators") not in ("regulators", "combined"):
+            raise ValueError("model.conditioning.source must be regulators or combined")
+        if cond_cfg.get("where", "trunk") not in ("head", "trunk", "both"):
+            raise ValueError("model.conditioning.where must be head, trunk or both")
     for library in LIBRARIES:
         kind = config["model"][library]["kind"]
         if kind not in OUTPUTS:
@@ -325,6 +335,24 @@ def exon_features(junctions: Sequence[int], positions: np.ndarray, length: int) 
     ).astype(np.float32)
 
 
+def _cache_states(cache: TxCache) -> tuple[np.ndarray, np.ndarray]:
+    """Memoised ``(regulators, combined)`` state matrices ``(C, D)`` from ``state.npz``."""
+    cached = cache.__dict__.get("_fastloop_states")
+    if cached is not None:
+        return cached
+    path = cache.path / "state.npz"
+    n_cond = len(cache.conditions)
+    if path.exists():
+        with np.load(path) as data:
+            reg = np.asarray(data["regulators"], dtype=np.float32)
+            comb = np.asarray(data["combined"], dtype=np.float32)
+    else:
+        reg = np.zeros((n_cond, 1), dtype=np.float32)
+        comb = np.zeros((n_cond, 1), dtype=np.float32)
+    cache.__dict__["_fastloop_states"] = (reg, comb)
+    return reg, comb
+
+
 def crop_example(
     cache: TxCache, row, condition: str, start: int, crop: int, tis_target: str = "pooled"
 ) -> dict[str, np.ndarray]:
@@ -337,6 +365,7 @@ def crop_example(
     k = cache.condition_index(condition)
     n = max(0, min(crop, int(row.length) - start))
     lo = int(row.offset) + start
+    st_reg, st_all = _cache_states(cache)
     out = {
         "emb": np.zeros((crop, cache.array(row.shard, "emb").shape[1]), np.float16),
         "rna": np.zeros((crop, 2), np.float32),
@@ -345,6 +374,8 @@ def crop_example(
         "pos": np.zeros(crop, np.int32),
         "exon": np.zeros((crop, EXON_FEATURES), np.float32),
         "seq": np.full(crop, SEQ_N, np.int8),
+        "state_reg": st_reg[k],
+        "state_all": st_all[k],
     }
     out["exon"][:n] = exon_features(
         getattr(row, "junctions", ()), np.arange(start, start + n), int(row.length)
@@ -393,7 +424,11 @@ class Sampler:
         self.mode, self.single = data["crop_mode"], data["batch_condition"] == "single"
         if self.mode not in ("random", "start"):
             raise ValueError(f"crop_mode must be random or start, not {self.mode!r}")
+        self.anchor_frac = float(data.get("anchor_frac", 0.0))
+        self.jitter = int(data.get("jitter", 0))
         self.rng = np.random.default_rng(int(config["seed"]))
+        self.emb_drop_prob = float(data.get("emb_drop_prob", 0.0))
+        self.drop_rng = np.random.default_rng(int(config["seed"]) + 7919)
         self.rows = cache.rows("train").reset_index(drop=True)
         self.records = list(self.rows.itertuples(index=False))
         self.conditions = train_conditions_of(config, cache.conditions)
@@ -425,9 +460,14 @@ class Sampler:
             idx, p = self.pools[c]
             row = self.records[int(idx[self.rng.choice(len(idx), p=p)])]
             extra = int(row.length) - self.crop
-            start = (
-                int(self.rng.integers(0, extra + 1)) if extra > 0 and self.mode == "random" else 0
-            )
+            if extra > 0 and self.mode == "random":
+                if self.anchor_frac > 0.0 and float(self.drop_rng.random()) < self.anchor_frac:
+                    hi = min(extra, max(0, self.jitter))
+                    start = int(self.drop_rng.integers(0, hi + 1)) if hi > 0 else 0
+                else:
+                    start = int(self.rng.integers(0, extra + 1))
+            else:
+                start = 0
             rows.append(row)
             starts.append(start)
         return rows, conditions, starts
@@ -439,6 +479,16 @@ class Sampler:
             crop_example(self.cache, r, c, s, self.crop, self.tis_target)
             for r, c, s in zip(rows, conditions, starts, strict=True)
         ]
+        if self.emb_drop_prob > 0.0:
+            for ex in examples:
+                if "emb" in ex and float(self.drop_rng.random()) < self.emb_drop_prob:
+                    ex["emb"] = np.zeros_like(ex["emb"])
+                for sk in ("state_reg", "state_all"):
+                    if sk in ex:
+                        st = np.asarray(ex[sk], dtype=np.float32)
+                        keep = (self.drop_rng.random(st.shape) >= 0.15).astype(np.float32)
+                        noise = self.drop_rng.normal(0.0, 0.08, size=st.shape).astype(np.float32)
+                        ex[sk] = st * keep + noise
         return stack_examples(examples, rows)
 
 
@@ -582,8 +632,69 @@ def _input_position(batch, ctx):
     import jax.numpy as jnp
 
     pos = batch["pos"].astype(jnp.float32)
-    to_end = jnp.maximum(batch["length"][:, None].astype(jnp.float32) - 1 - pos, 0.0)
-    return jnp.stack([jnp.log1p(pos), jnp.log1p(to_end)], axis=-1) / 10.0
+    length = batch["length"][:, None].astype(jnp.float32)
+    to_end = jnp.maximum(length - 1.0 - pos, 0.0)
+    return jnp.stack(
+        [
+            jnp.log1p(pos / 200.0) / 4.0,
+            jnp.log1p(to_end / 200.0) / 4.0,
+            pos / jnp.maximum(length, 1.0),
+        ],
+        axis=-1,
+    )
+
+
+@register(INPUTS, "position_wald")
+def _input_position_wald(batch, ctx):
+    """Empirical TSS-anchored Fokker-Planck Wald arrival and telescoping 43S coordinates."""
+    import jax.numpy as jnp
+
+    pos = jnp.maximum(batch["pos"].astype(jnp.float32), 0.0)
+    length = jnp.maximum(batch["length"][:, None].astype(jnp.float32), 1.0)
+    to_end = jnp.maximum(length - 1.0 - pos, 0.0)
+
+    surv_18 = jnp.exp(-pos / 18.0)
+    surv_75 = jnp.exp(-pos / 75.0)
+    surv_300 = jnp.exp(-pos / 300.0)
+    cap_occluded = surv_18
+    leader_window = surv_300 - surv_18
+
+    if "rna" in batch:
+        rna_cov = jnp.maximum(batch["rna"].astype(jnp.float32), 0.0)
+        if rna_cov.ndim == 3:
+            rna_cov = rna_cov[..., 0]
+        mask = (pos < length).astype(jnp.float32)
+        rna_masked = rna_cov * mask
+        cum_rna = jnp.cumsum(rna_masked, axis=1)
+        tot_rna = jnp.sum(rna_masked, axis=1, keepdims=True)
+        frac_rna = cum_rna / (tot_rna + 1e-4)
+        tss_onset = frac_rna / (frac_rna + 0.03)
+        active_leader = tss_onset * jnp.exp(-frac_rna / 0.22)
+        u_wald = (frac_rna + 0.025) / 0.163
+        wald_raw = jnp.power(u_wald, -1.5) * jnp.exp(-2.0 * jnp.square(u_wald - 1.0) / u_wald)
+        wald_peak = (0.6930007**-1.5) * jnp.exp(-2.0 * ((0.6930007 - 1.0) ** 2) / 0.6930007)
+        wald_post_tss = tss_onset * jnp.clip(wald_raw / wald_peak, 0.0, 1.0)
+    else:
+        tss_onset = 1.0 - surv_18
+        active_leader = surv_300 - surv_75
+        u_wald = (pos + 24.0) / 160.0
+        wald_raw = jnp.power(u_wald, -1.5) * jnp.exp(-2.0 * jnp.square(u_wald - 1.0) / u_wald)
+        wald_peak = (0.6930007**-1.5) * jnp.exp(-2.0 * ((0.6930007 - 1.0) ** 2) / 0.6930007)
+        wald_post_tss = jnp.clip(wald_raw / wald_peak, 0.0, 1.0)
+
+    return jnp.stack(
+        [
+            jnp.log1p(pos / 200.0) / 4.0,
+            jnp.log1p(to_end / 200.0) / 4.0,
+            pos / length,
+            cap_occluded,
+            leader_window,
+            tss_onset,
+            active_leader,
+            wald_post_tss,
+        ],
+        axis=-1,
+    )
 
 
 @register(TRUNKS, "mlp")
@@ -679,6 +790,462 @@ def _trunk_attention(x, valid, cfg):
         )
         h = (h + y) * valid[..., None]
     return h
+
+
+@register(TRUNKS, "phase_conv")
+def _trunk_phase_conv(x, valid, cfg):
+    """1-bp local + reading-frame-locked (mod-3 dilation) residual trunk.
+
+    Alternates narrow 1-bp local convolutions with frame-preserving dilations ``3, 6, 12, 24, ...``
+    so 3-nt codon phase is propagated without pooling or cross-frame aliasing.
+    """
+    import haiku as hk
+    import jax
+
+    hidden = int(cfg.get("hidden", 192))
+    channels = int(cfg.get("channels", 96))
+    local_w = int(cfg.get("width", 5))
+    causal = cfg.get("causal", False)
+    rates = cfg.get("dilations", (3, 6, 12, 24, 48))
+    zeros = hk.initializers.Constant(0.0)
+    h = (
+        jax.nn.silu(hk.Conv1D(hidden, local_w, padding="SAME", name="phase_in")(x))
+        * valid[..., None]
+    )
+    for i, rate in enumerate(rates):
+        rate = int(rate)
+        pad = {"up": ((2 * rate, 0),), "down": ((0, 2 * rate),)}.get(causal, "SAME")
+        y_frame = hk.Conv1D(channels, 3, rate=rate, padding=pad, name=f"phase_dil{i}")(h)
+        y_loc = hk.Conv1D(channels, 3, rate=1, padding="SAME", name=f"phase_loc{i}")(h)
+        gated = jax.nn.silu(y_frame) * jax.nn.sigmoid(y_loc)
+        out = hk.Conv1D(hidden, 1, w_init=zeros, b_init=zeros, name=f"phase_out{i}")(gated)
+        h = (h + out) * valid[..., None]
+    return h
+
+
+@register(TRUNKS, "gated_scan")
+def _trunk_gated_scan(x, valid, cfg):
+    """Differentiable 5'->3' dual scanning (stride-1) and reading-frame (stride-3) recurrence."""
+    import haiku as hk
+    import jax
+    import jax.numpy as jnp
+
+    hidden = int(cfg.get("hidden", 192))
+    layers = int(cfg.get("layers", 2))
+    zeros = hk.initializers.Constant(0.0)
+    h = jax.nn.silu(hk.Conv1D(hidden, int(cfg.get("width", 7)), padding="SAME", name="scan_in")(x))
+    h = h * valid[..., None]
+    half = hidden // 2
+
+    def _lin_scan(a, b):
+        def combine(lhs, rhs):
+            return lhs[0] * rhs[0], rhs[0] * lhs[1] + rhs[1]
+
+        return jax.lax.associative_scan(combine, (a, b), axis=1)[1]
+
+    for i in range(layers):
+        norm = hk.LayerNorm(-1, create_scale=True, create_offset=True, name=f"scan{i}_ln")(h)
+        gates = jax.nn.sigmoid(
+            hk.Conv1D(hidden, 3, padding=((2, 0),), name=f"scan{i}_gate")(norm) + 1.5
+        )
+        vals = jax.nn.silu(hk.Conv1D(hidden, 3, padding=((2, 0),), name=f"scan{i}_val")(norm))
+        gates = jnp.where(valid[..., None], gates, 0.0)
+        vals = jnp.where(valid[..., None], vals, 0.0)
+
+        # Stride-1 5'->3' scanning channels
+        s1 = _lin_scan(gates[..., :half], vals[..., :half])
+
+        # Stride-3 reading-frame-locked channels
+        bsz, seqlen, _ = h.shape
+        rem = (-seqlen) % 3
+        pad_cfg = [(0, 0), (0, rem), (0, 0)]
+        g3 = jnp.pad(gates[..., half:], pad_cfg).reshape(bsz, -1, 3, hidden - half)
+        v3 = jnp.pad(vals[..., half:], pad_cfg).reshape(bsz, -1, 3, hidden - half)
+        s3 = _lin_scan(g3, v3).reshape(bsz, -1, hidden - half)[:, :seqlen]
+
+        merged = jnp.concatenate([s1, s3], axis=-1)
+        proj = hk.Linear(hidden, w_init=zeros, b_init=zeros, name=f"scan{i}_out")(merged)
+        h = (h + proj) * valid[..., None]
+    return h
+
+
+@register(TRUNKS, "brownian_ratchet")
+def _trunk_brownian_ratchet(x, valid, cfg):
+    """Bidirectional 43S Brownian sliding partition & eIF5B/eRF1 subunit-joining ratchet trunk."""
+    import haiku as hk
+    import jax
+    import jax.numpy as jnp
+
+    hidden = int(cfg.get("hidden", 256))
+    channels = int(cfg.get("channels", max(64, hidden // 2)))
+    rates = tuple(cfg.get("dilations", (3, 6, 12, 24, 48)))
+    n_scan = 32
+    zeros = hk.initializers.Constant(0.0)
+    small_init = hk.initializers.TruncatedNormal(stddev=0.02)
+
+    x_f = x.astype(jnp.float32)
+    mask = valid[..., None].astype(jnp.float32)
+
+    c_codon = hidden // 2
+    c_kozak = hidden // 4
+    c_chan = hidden - c_codon - c_kozak
+    h_codon = jax.nn.silu(hk.Conv1D(c_codon, 3, padding="SAME", name="codon_in")(x_f))
+    h_kozak = jax.nn.silu(hk.Conv1D(c_kozak, 9, padding="SAME", name="kozak_in")(x_f))
+    h_chan = jax.nn.silu(hk.Conv1D(c_chan, 17, padding="SAME", name="chan_in")(x_f))
+    h = jnp.concatenate([h_codon, h_kozak, h_chan], axis=-1) * mask
+
+    def _lin_scan_op(left, right):
+        a_l, b_l = left
+        a_r, b_r = right
+        return a_r * a_l, a_r * b_l + b_r
+
+    def _sliding_ratchet_stage(h_in, stage_name: str):
+        bsz, seq_len, width = h_in.shape
+        z_well = hk.Conv1D(n_scan, 7, padding="SAME", with_bias=False, name=f"{stage_name}_well")(
+            h_in
+        )
+        u_well = 2.5 * jnp.tanh(jax.nn.relu(z_well)) * mask
+        lam_back = 1.0 + 5.0 * jax.nn.sigmoid(
+            hk.get_parameter(
+                f"{stage_name}_lam_back", (1, n_scan), init=hk.initializers.Constant(-0.4)
+            )
+        )
+        lam_fwd = 2.0 + 8.0 * jax.nn.sigmoid(
+            hk.get_parameter(
+                f"{stage_name}_lam_fwd", (1, n_scan), init=hk.initializers.Constant(0.0)
+            )
+        )
+        deltas = jnp.arange(-9, 10, dtype=jnp.float32)[:, None]
+        decay = jnp.where(deltas < 0.0, jnp.abs(deltas) / lam_back, deltas / lam_fwd)
+        k_slide = jnp.exp(-decay)
+        k_slide = k_slide / jnp.sum(k_slide, axis=0, keepdims=True)
+        k_dw = k_slide[:, None, :].astype(h_in.dtype)
+
+        ex_u = (jnp.exp(u_well) - 1.0) * mask
+        z_part = 1.0 + jax.lax.conv_general_dilated(
+            ex_u,
+            k_dw,
+            window_strides=(1,),
+            padding="SAME",
+            dimension_numbers=("NWC", "WIO", "NWC"),
+            feature_group_count=n_scan,
+        )
+        phi_slide = ((1.0 + ex_u) / jnp.maximum(z_part, 1e-6)) * mask
+
+        shift_nt = min(14, seq_len)
+        pad_ds = jnp.zeros((bsz, shift_nt, width), dtype=h_in.dtype)
+        h_ds = jnp.concatenate([h_in[:, shift_nt:, :], pad_ds], axis=1)
+        z_pore = hk.Conv1D(n_scan, 7, padding="SAME", with_bias=False, name=f"{stage_name}_pore")(
+            h_ds
+        )
+        u_pore = jnp.tanh(jax.nn.relu(z_pore)) * mask
+        alpha_dwell = jax.nn.softplus(
+            hk.get_parameter(
+                f"{stage_name}_alpha_dwell", (1, 1, n_scan), init=hk.initializers.Constant(-0.4)
+            )
+        )
+        dwell_gain = 1.0 + alpha_dwell * u_pore
+
+        z_cog = hk.Conv1D(n_scan, 3, padding="SAME", with_bias=False, name=f"{stage_name}_cog")(
+            h_in
+        )
+        q_cog = jax.nn.relu(z_cog) * mask
+        theta_mm = jax.nn.softplus(
+            hk.get_parameter(
+                f"{stage_name}_theta_mm", (1, 1, n_scan), init=hk.initializers.Constant(-0.8)
+            )
+        )
+        alpha_ncog = jax.nn.sigmoid(
+            hk.get_parameter(
+                f"{stage_name}_alpha_ncog", (1, 1, n_scan), init=hk.initializers.Constant(0.0)
+            )
+        )
+        z_ncog = hk.Conv1D(n_scan, 5, padding="SAME", with_bias=False, name=f"{stage_name}_ncog")(
+            h_in
+        )
+        q_ncog = alpha_ncog * jax.nn.relu(z_ncog - theta_mm) * dwell_gain * mask
+
+        k_60s = jax.nn.softplus(
+            hk.get_parameter(
+                f"{stage_name}_k_60s", (1, 1, n_scan), init=hk.initializers.Constant(0.2)
+            )
+        )
+        r_48s = k_60s * phi_slide * (q_cog + q_ncog)
+        p_commit = (0.86 * r_48s / (1.0 + r_48s)) * mask
+
+        z_cand = hk.Conv1D(n_scan, 3, padding="SAME", with_bias=False, name=f"{stage_name}_cand")(
+            h_in
+        )
+        c_cand = jax.nn.silu(z_cand) * phi_slide * dwell_gain * mask
+
+        gamma_scan = jax.nn.sigmoid(
+            hk.get_parameter(
+                f"{stage_name}_gamma_scan", (1, 1, n_scan), init=hk.initializers.Constant(4.8)
+            )
+        )
+        a_scan = jnp.where(mask > 0.5, gamma_scan * (1.0 - p_commit), 1.0)
+        ones_1 = jnp.ones((bsz, 1, n_scan), dtype=h_in.dtype)
+        zeros_1 = jnp.zeros((bsz, 1, n_scan), dtype=h_in.dtype)
+        a_shift = jnp.concatenate([ones_1, a_scan[:, :-1, :]], axis=1)
+        b_shift = jnp.concatenate([zeros_1, p_commit[:, :-1, :]], axis=1)
+        _, d_occ = jax.lax.associative_scan(_lin_scan_op, (a_shift, b_shift), axis=1)
+        d_occ = d_occ * mask
+
+        sigma_occ = jax.nn.sigmoid(
+            hk.get_parameter(
+                f"{stage_name}_sigma_occ", (1, 1, n_scan), init=hk.initializers.Constant(1.0)
+            )
+        )
+        s_prim = 1.0 - sigma_occ * d_occ
+        j_prim = p_commit * s_prim * mask
+
+        theta_rf = jax.nn.softplus(
+            hk.get_parameter(
+                f"{stage_name}_theta_rf", (1, 1, n_scan), init=hk.initializers.Constant(-0.9)
+            )
+        )
+        z_rf = hk.Conv1D(n_scan, 5, padding="SAME", with_bias=False, name=f"{stage_name}_rf")(h_in)
+        p_rf = 0.98 * jnp.tanh(jax.nn.relu(z_rf - theta_rf)) * mask
+        gamma_elong = jax.nn.sigmoid(
+            hk.get_parameter(
+                f"{stage_name}_gamma_elong", (1, 1, n_scan), init=hk.initializers.Constant(4.8)
+            )
+        )
+        a_elong = gamma_elong * (1.0 - p_rf) * mask
+
+        pad_len = (3 - (seq_len % 3)) % 3
+        if pad_len > 0:
+            pad_e = jnp.zeros((bsz, pad_len, n_scan), dtype=h_in.dtype)
+            a_pad = jnp.concatenate([a_elong, pad_e], axis=1)
+            j_pad = jnp.concatenate([j_prim, pad_e], axis=1)
+            prf_pad = jnp.concatenate([p_rf, pad_e], axis=1)
+        else:
+            a_pad, j_pad, prf_pad = a_elong, j_prim, p_rf
+
+        n_codons = (seq_len + pad_len) // 3
+        a_f = a_pad.reshape(bsz, n_codons, 3, n_scan)
+        j_f = j_pad.reshape(bsz, n_codons, 3, n_scan)
+        prf_f = prf_pad.reshape(bsz, n_codons, 3, n_scan)
+        _, e_f = jax.lax.associative_scan(_lin_scan_op, (a_f, j_f), axis=1)
+        rho_f = jnp.tanh(e_f)
+        delta_frame_f = 1.5 * (rho_f - jnp.mean(rho_f, axis=2, keepdims=True))
+
+        zeros_c1 = jnp.zeros((bsz, 1, 3, n_scan), dtype=h_in.dtype)
+        rho_prev_f = jnp.concatenate([zeros_c1, rho_f[:, :-1, :, :]], axis=1)
+        j_term_f = prf_f * rho_prev_f
+
+        rho_80s = rho_f.reshape(bsz, seq_len + pad_len, n_scan)[:, :seq_len, :] * mask
+        delta_frame = delta_frame_f.reshape(bsz, seq_len + pad_len, n_scan)[:, :seq_len, :] * mask
+        j_term = j_term_f.reshape(bsz, seq_len + pad_len, n_scan)[:, :seq_len, :] * mask
+
+        f_recycle = jax.nn.sigmoid(
+            hk.get_parameter(
+                f"{stage_name}_f_recycle", (1, 1, n_scan), init=hk.initializers.Constant(-0.4)
+            )
+        )
+        gamma_rescan = jax.nn.sigmoid(
+            hk.get_parameter(
+                f"{stage_name}_gamma_rescan", (1, 1, n_scan), init=hk.initializers.Constant(4.2)
+            )
+        )
+        a_resc = jnp.where(mask > 0.5, gamma_rescan * (1.0 - p_commit), 1.0)
+        b_resc = f_recycle * j_term
+        a_resc_s = jnp.concatenate([ones_1, a_resc[:, :-1, :]], axis=1)
+        b_resc_s = jnp.concatenate([zeros_1, b_resc[:, :-1, :]], axis=1)
+        _, r_pool = jax.lax.associative_scan(_lin_scan_op, (a_resc_s, b_resc_s), axis=1)
+        r_surv = jnp.tanh(r_pool) * mask
+
+        beta_reinit = jax.nn.sigmoid(
+            hk.get_parameter(
+                f"{stage_name}_beta_reinit", (1, 1, n_scan), init=hk.initializers.Constant(-0.5)
+            )
+        )
+        s_tot = s_prim + beta_reinit * (1.0 - s_prim) * r_surv
+        c_avail = c_cand * s_tot
+        c_reinit = c_cand * (1.0 - s_prim) * r_surv
+        j_tot = p_commit * s_tot * mask
+
+        kin_feats = jnp.concatenate([c_avail, c_reinit, j_tot, rho_80s, delta_frame], axis=-1)
+        dh = hk.Conv1D(width, 1, with_bias=False, w_init=small_init, name=f"{stage_name}_out")(
+            kin_feats
+        )
+        return (h_in + dh) * mask
+
+    mid_idx = max(0, len(rates) // 2)
+    for i, rate in enumerate(rates):
+        rate = int(rate)
+        y_frame = hk.Conv1D(channels, 3, rate=rate, padding="SAME", name=f"phase_dil{i}")(h)
+        y_loc = hk.Conv1D(channels, 3, rate=1, padding="SAME", name=f"phase_loc{i}")(h)
+        gated = jax.nn.silu(y_frame) * jax.nn.sigmoid(y_loc)
+        out = hk.Conv1D(hidden, 1, with_bias=False, w_init=zeros, name=f"phase_out{i}")(gated)
+        h = (h + out) * mask
+        if i == mid_idx:
+            h = _sliding_ratchet_stage(h, "slide_ratchet_mid")
+
+    h = _sliding_ratchet_stage(h, "slide_ratchet_out")
+    return h
+
+
+def apply_state_modulation(h, batch: Mapping, valid, cond_cfg: Mapping, name: str):
+    """Apply FiLM, conditional LoRA, or coupled sliding-clamp/TC-dipole cell-state modulation."""
+    import haiku as hk
+    import jax
+    import jax.numpy as jnp
+
+    key = "state_reg" if cond_cfg.get("source", "regulators") == "regulators" else "state_all"
+    z = batch[key].astype(jnp.float32)
+    width = h.shape[-1]
+    zeros = hk.initializers.Constant(0.0)
+    kind = cond_cfg.get("kind", "film")
+    if kind == "film":
+        z_hid = int(cond_cfg.get("hidden", 64))
+        scale = float(cond_cfg.get("scale", 1.0))
+        zh = jax.nn.silu(hk.Linear(z_hid, name=f"{name}_z0")(z))
+        gb = hk.Linear(2 * width, w_init=zeros, b_init=zeros, name=f"{name}_film")(zh)
+        gamma, beta = jnp.split(gb, 2, axis=-1)
+        mod = h * (1.0 + scale * jnp.tanh(gamma)[:, None, :]) + scale * beta[:, None, :]
+        nl_init = hk.initializers.TruncatedNormal(stddev=0.02)
+        nl_delta = hk.Linear(width, w_init=nl_init, b_init=zeros, name=f"{name}_nl")(
+            jax.nn.silu(mod) - jax.nn.silu(h)
+        )
+        out = mod + nl_delta
+    elif kind == "cond_dipole":
+        gamma_phys = 0.40 * jax.nn.sigmoid(
+            hk.get_parameter(
+                f"{name}_gamma_phys", (1, z.shape[-1]), init=hk.initializers.Constant(-0.4)
+            )
+        )
+        mu_pca = 3.5 * jnp.tanh(z / 3.5) + gamma_phys * jnp.tanh(1.25 * z)
+        if "rna_tx" in batch:
+            rna_tx = jnp.maximum(batch["rna_tx"].astype(jnp.float32), 0.0)
+            delta_mu_rna = jnp.tanh(0.5 * (jnp.log1p(rna_tx[:, :1]) - jnp.log1p(rna_tx[:, 1:])))
+        else:
+            delta_mu_rna = jnp.zeros((z.shape[0], 1), dtype=jnp.float32)
+
+        mu = jnp.concatenate([mu_pca, delta_mu_rna], axis=-1)
+        n_inputs = mu.shape[-1]
+        n_modes = int(cond_cfg.get("rank", 12))
+        scale = float(cond_cfg.get("scale", 0.42))
+
+        e0_grid = jnp.linspace(0.30, 3.10, n_modes)[None, :]
+        k0_grid = jnp.exp(jnp.linspace(-1.15, 1.15, n_modes))[None, :]
+
+        w_init = hk.initializers.TruncatedNormal(stddev=1.0 / math.sqrt(max(n_inputs, 1)))
+        w_fid_raw = hk.get_parameter(f"{name}_w_fid", (n_inputs, n_modes), init=w_init)
+        w_fid_unit = w_fid_raw / (jnp.linalg.norm(w_fid_raw, axis=0, keepdims=True) + 1e-6)
+        w_tc_raw = hk.get_parameter(f"{name}_w_tc", (n_inputs, n_modes), init=w_init)
+        w_tc_unit = w_tc_raw / (jnp.linalg.norm(w_tc_raw, axis=0, keepdims=True) + 1e-6)
+
+        beta_fid = jax.nn.softplus(
+            hk.get_parameter(
+                f"{name}_beta_fid_raw", (1, n_modes), init=hk.initializers.Constant(-0.6)
+            )
+        )
+        beta_tc = jax.nn.softplus(
+            hk.get_parameter(
+                f"{name}_beta_tc_raw", (1, n_modes), init=hk.initializers.Constant(-0.6)
+            )
+        )
+        j_raw = hk.get_parameter(
+            f"{name}_j_allostery", (n_modes, n_modes), init=hk.initializers.Constant(0.0)
+        )
+        j_sym = 0.5 * (j_raw + jnp.swapaxes(j_raw, 0, 1))
+        off_diag = 1.0 - jnp.eye(n_modes, dtype=jnp.float32)
+        j_coup = (1.6 / float(max(n_modes - 1, 1))) * jnp.tanh(j_sym) * off_diag
+
+        dg_fid = jnp.clip(beta_fid * jnp.matmul(mu, w_fid_unit), -3.2, 3.2)
+        dy_fid = jax.nn.sigmoid(dg_fid - e0_grid) - jax.nn.sigmoid(-e0_grid)
+        dg_tc = jnp.clip(
+            beta_tc * jnp.matmul(mu, w_tc_unit) + jnp.matmul(dy_fid, j_coup), -3.2, 3.2
+        )
+        k_tc_state = k0_grid * jnp.exp(dg_tc)
+        dy_tc = k_tc_state / (1.0 + k_tc_state) - k0_grid / (1.0 + k0_grid)
+
+        if "rna" in batch:
+            rna_cov = jnp.maximum(batch["rna"].astype(jnp.float32), 0.0)
+            if rna_cov.ndim == 3:
+                rna_cov = rna_cov[..., 0]
+            rna_valid = jnp.where(valid, rna_cov, 0.0)
+            cum_rna = jnp.cumsum(rna_valid, axis=1)
+            tot_rna = jnp.sum(rna_valid, axis=1, keepdims=True)
+            frac_rna = cum_rna / (tot_rna + 1e-4)
+            tss_active = frac_rna / (frac_rna + 0.025)
+            cap_zone = tss_active * jnp.exp(-frac_rna / 0.09)
+            trans_zone = tss_active * (frac_rna / 0.22) * jnp.exp(1.0 - frac_rna / 0.22)
+            body_zone = tss_active * (1.0 - jnp.exp(-frac_rna / 0.25))
+        else:
+            pos = (
+                jnp.maximum(batch["pos"].astype(jnp.float32), 0.0)
+                if "pos" in batch
+                else jnp.broadcast_to(
+                    jnp.arange(h.shape[1], dtype=jnp.float32)[None, :], h.shape[:2]
+                )
+            )
+            cap_zone = jnp.exp(-pos / 90.0)
+            trans_zone = (pos / 220.0) * jnp.exp(1.0 - pos / 220.0)
+            body_zone = 1.0 - jnp.exp(-pos / 250.0)
+
+        leader_zone = jnp.clip(cap_zone + 0.5 * trans_zone, 0.0, 1.0)
+        dipole_zone = leader_zone - body_zone
+
+        kappa_fid = 0.60 * jnp.tanh(
+            hk.get_parameter(
+                f"{name}_kappa_fid", (1, 1, n_modes), init=hk.initializers.Constant(0.0)
+            )
+        )
+        alpha_bulk = jax.nn.sigmoid(
+            hk.get_parameter(
+                f"{name}_alpha_bulk", (1, 1, n_modes), init=hk.initializers.Constant(-0.2)
+            )
+        )
+        kappa_dipole = 0.85 * jnp.tanh(
+            hk.get_parameter(
+                f"{name}_kappa_dipole", (1, 1, n_modes), init=hk.initializers.Constant(0.0)
+            )
+        )
+        env_fid = 1.0 + kappa_fid * dipole_zone[:, :, None]
+        env_tc = alpha_bulk + kappa_dipole * dipole_zone[:, :, None]
+        dy = dy_fid[:, None, :] * env_fid + dy_tc[:, None, :] * env_tc
+
+        u_init = hk.initializers.TruncatedNormal(stddev=1.0 / math.sqrt(max(width, 1)))
+        u_raw = hk.get_parameter(f"{name}_kr_u", (width, n_modes), init=u_init)
+        u_unit = u_raw / (jnp.linalg.norm(u_raw, axis=0, keepdims=True) + 1e-6)
+        v_raw = hk.get_parameter(
+            f"{name}_kr_v", (n_modes, width), init=hk.initializers.TruncatedNormal(stddev=0.045)
+        )
+        w_diag = 0.50 * jnp.tanh(
+            hk.get_parameter(
+                f"{name}_kr_diag", (n_modes, width), init=hk.initializers.Constant(0.0)
+            )
+        )
+        diag_gain = jnp.einsum("blm,mc->blc", dy, w_diag)
+        lowrank_transfer = jnp.einsum("blc,cm,blm,md->bld", h, u_unit, dy, v_raw)
+        out = h * (1.0 + scale * diag_gain) + scale * lowrank_transfer
+    else:
+        rank = int(cond_cfg.get("rank", 8))
+        z_hid = int(cond_cfg.get("hidden", 32))
+        scale = float(cond_cfg.get("scale", 0.35))
+        z_rms = jnp.sqrt(jnp.mean(jnp.square(z), axis=-1, keepdims=True) + 1e-6)
+        z_norm = z / z_rms
+        if "rna_tx" in batch:
+            rna_tx = jnp.maximum(batch["rna_tx"].astype(jnp.float32), 0.0)
+            rna_ratio = jnp.log1p(rna_tx[:, :1]) - jnp.log1p(rna_tx[:, 1:])
+        else:
+            rna_ratio = jnp.zeros((z_norm.shape[0], 1), dtype=jnp.float32)
+        z_in = jnp.concatenate([z_norm, rna_ratio], axis=-1)
+        zh = jax.nn.silu(hk.Linear(z_hid, name=f"{name}_z0")(z_in))
+        tn02 = hk.initializers.TruncatedNormal(stddev=0.02)
+        tn05 = hk.initializers.TruncatedNormal(stddev=0.05)
+        u_init = hk.initializers.TruncatedNormal(stddev=1.0 / math.sqrt(max(width, 1)))
+        u_raw = hk.get_parameter(f"{name}_lora_u", (width, rank), init=u_init)
+        u_colnorm = u_raw / (jnp.linalg.norm(u_raw, axis=0, keepdims=True) + 1e-6)
+        v = hk.get_parameter(f"{name}_lora_v", (rank, width), init=tn05)
+        gamma = jnp.tanh(hk.Linear(width, w_init=tn02, b_init=zeros, name=f"{name}_gamma")(zh))
+        g = jnp.tanh(hk.Linear(rank, w_init=tn02, b_init=zeros, name=f"{name}_gate")(zh))
+        out = h * (1.0 + scale * gamma[:, None, :]) + scale * jnp.einsum(
+            "blc,cr,br,rd->bld", h, u_colnorm, g, v
+        )
+    return jnp.where(valid[..., None], out, 0.0)
 
 
 def block_softmax(amount, logits, valid, block: int, offset: int = 0):
@@ -790,14 +1357,34 @@ def frame_blur(x, weights):
     return sum(weights[j] * padded[:, j : j + length] for j in range(taps))
 
 
-def codon_hazard(onehot, valid, channels: int):
-    """Learned ``(B, L)`` logit of the codon starting at each nt (one-hot nt i..i+2 -> MLP)."""
+def codon_hazard(
+    onehot, valid, channels: int, width: int = 3, layers: int = 1, init_scale: float = 0.0
+):
+    """Learned ``(B, L)`` termination logit from 1-bp local sequence context around each nt.
+
+    With defaults ``(width=3, layers=1, init_scale=0.0)`` matches the legacy 3-mer conv exactly;
+    wider ``width`` / ``layers >= 2`` / ``init_scale > 0`` enables gradient-rich learning of stop
+    codons and 3' readthrough context without hard-coded ``STOP_CODES``.
+    """
     import haiku as hk
     import jax
 
+    if int(width) == 3 and int(layers) == 1:
+        pad = ((0, 2),)
+    else:
+        left = max(0, (int(width) - 3) // 2)
+        right = int(width) - 1 - left
+        pad = ((left, right),)
+    h = jax.nn.relu(hk.Conv1D(channels, int(width), padding=pad, name="chx_flux_codon")(onehot))
+    for i in range(1, int(layers)):
+        h = jax.nn.relu(hk.Conv1D(channels, 3, padding="SAME", name=f"chx_flux_codon_{i}")(h))
+    w_init = (
+        hk.initializers.Constant(0.0)
+        if float(init_scale) == 0.0
+        else hk.initializers.TruncatedNormal(stddev=float(init_scale))
+    )
     zeros = hk.initializers.Constant(0.0)
-    h = hk.Conv1D(channels, 3, padding=((0, 2),), name="chx_flux_codon")(onehot)
-    out = hk.Linear(1, w_init=zeros, b_init=zeros, name="chx_flux_codon_out")(jax.nn.relu(h))
+    out = hk.Linear(1, w_init=w_init, b_init=zeros, name="chx_flux_codon_out")(h)
     return out[..., 0] * valid
 
 
@@ -938,7 +1525,12 @@ def make_model(config: Mapping, ctx: Mapping, embed_proj: int | None = None):
             batch = {**batch, "emb": jnp.broadcast_to(emb, (*valid.shape, emb.shape[-1]))}
         x = jnp.concatenate([INPUTS[n](batch, ctx) for n in config["inputs"]], axis=-1)
         x = jnp.where(valid[..., None], x.astype(jnp.float32), 0.0)
+        cond_cfg = model.get("conditioning")
+        cond_where = cond_cfg.get("where", "trunk") if cond_cfg else None
+        cond_tis_only = bool(cond_cfg.get("tis_only", False)) if cond_cfg else False
         h = trunk(x, valid, model["trunk"])
+        if cond_cfg and cond_where in ("trunk", "both"):
+            h = apply_state_modulation(h, batch, valid, cond_cfg, "cond_trunk")
         h_chx = h
         if model.get("split_trunk") or model.get("chx_trunk"):
             chx_cfg = model.get("chx_trunk") or model["trunk"]
@@ -957,16 +1549,21 @@ def make_model(config: Mapping, ctx: Mapping, embed_proj: int | None = None):
                 x_chx = jnp.concatenate([x, chx_seq], axis=-1)
             with hk.name_scope("chx_trunk"):
                 h_chx = TRUNKS[chx_cfg["kind"]](x_chx, valid, chx_cfg)
+            if cond_cfg and not cond_tis_only and cond_where in ("trunk", "both"):
+                h_chx = apply_state_modulation(h_chx, batch, valid, cond_cfg, "cond_chx_trunk")
         if model.get("chx_context"):
             with hk.name_scope("chx_context"):
                 cctx = model["chx_context"]
                 h_chx = TRUNKS[cctx["kind"]](h_chx, valid, cctx)
+        if cond_cfg and not cond_tis_only and cond_where in ("head", "both"):
+            h_chx = apply_state_modulation(h_chx, batch, valid, cond_cfg, "cond_chx_head")
         n_chx, chx_fn = OUTPUTS[model["chx"]["kind"]]
         p_chx = head(h_chx, batch["strand"], n_chx, "chx_out")
         flux_cfg = model.get("chx_flux")
         chx = None if flux_cfg else chx_fn(p_chx, valid, model["chx"])
         tis_in = h
         seq_h = None
+        seq_gate_h = None
         if model.get("tis_onehot"):
             oh_cfg = model["tis_onehot"]
             seq_h = _onehot(batch)
@@ -978,6 +1575,8 @@ def make_model(config: Mapping, ctx: Mapping, embed_proj: int | None = None):
                     name=f"tis_onehot{i}",
                 )
                 seq_h = jax.nn.relu(conv(seq_h)) * valid[..., None]
+            if oh_cfg.get("seq_gate", False):
+                seq_gate_h = seq_h
             if oh_cfg.get("into", "head") == "context":
                 tis_in, seq_h = jnp.concatenate([tis_in, seq_h], axis=-1), None
         if model.get("tis_exon"):
@@ -988,21 +1587,49 @@ def make_model(config: Mapping, ctx: Mapping, embed_proj: int | None = None):
                 tis_in = TRUNKS[ctx_cfg["kind"]](tis_in, valid, ctx_cfg)
         if seq_h is not None:
             tis_in = jnp.concatenate([tis_in, seq_h], axis=-1)
+        if cond_cfg and cond_where in ("head", "both"):
+            tis_in = apply_state_modulation(tis_in, batch, valid, cond_cfg, "cond_tis_head")
         if model.get("chx_contrast"):
             ratios = chx_log_ratios(jax.lax.stop_gradient(chx))
             tis_in = jax.nn.relu(
                 hk.Linear(128, name="tis_hidden")(jnp.concatenate([h, ratios], -1))
             )
         n_tis, tis_fn = OUTPUTS[model["tis"]["kind"]]
-        tis = tis_fn(head(tis_in, batch["strand"], n_tis, "tis_out"), valid, model["tis"])
+        p_tis = head(tis_in, batch["strand"], n_tis, "tis_out")
+        if seq_gate_h is not None and n_tis >= 2:
+            gate_logit = hk.Linear(1, name="tis_seq_gate")(seq_gate_h)[..., 0] + 2.0
+            p_tis = jnp.stack(
+                [p_tis[..., 0], p_tis[..., 1] + jax.nn.log_sigmoid(gate_logit)], axis=-1
+            )
+        if model.get("tis_sharpen") and n_tis >= 2:
+            from tisiago.tracks.rna_features import box_mean
+
+            sh_cfg = model["tis_sharpen"]
+            sh_w = int(sh_cfg.get("width", 9))
+            alpha = jax.nn.softplus(
+                hk.get_parameter(
+                    "tis_sharpen_alpha",
+                    (),
+                    init=hk.initializers.Constant(float(sh_cfg.get("init", 0.0))),
+                )
+            )
+            local_bg = box_mean(p_tis[..., 1:2], sh_w)[..., 0]
+            p_tis = jnp.stack([p_tis[..., 0], p_tis[..., 1] - alpha * local_bg], axis=-1)
+        tis = tis_fn(p_tis, valid, model["tis"])
         log_r = hk.get_parameter("nb_log_r", (2,), init=hk.initializers.Constant(math.log(10.0)))
         if flux_cfg:
             stop_logit = None
             if flux_cfg.get("learned_hazard", True):
                 stop_logit = head(h_chx, batch["strand"], 1, "chx_flux_stop")[..., 0]
                 if flux_cfg.get("stop_onehot"):
+                    so_cfg = flux_cfg["stop_onehot"]
                     stop_logit = stop_logit + codon_hazard(
-                        _onehot(batch), valid, int(flux_cfg["stop_onehot"].get("channels", 16))
+                        _onehot(batch),
+                        valid,
+                        int(so_cfg.get("channels", 16)),
+                        width=int(so_cfg.get("width", 3)),
+                        layers=int(so_cfg.get("layers", 1)),
+                        init_scale=float(so_cfg.get("init_scale", 0.0)),
                     )
             ended = None
             if flux_cfg.get("stop_codons") == "fixed":
@@ -1690,7 +2317,8 @@ def score_predictions(
             utr5.append(is_utr5)
             seq, chx = seqs[index[tid]], reps["chx"]["pooled"][index[tid]]
             stops = [
-                orf_stop(seq, p) if u and seq is not None else -1 for p, u in zip(pos, is_utr5)
+                orf_stop(seq, p) if u and seq is not None else -1
+                for p, u in zip(pos, is_utr5, strict=True)
             ]
             ok = [
                 st > p and chx[p:st].sum() >= UTR5_MIN_ORF_READS

@@ -1,5 +1,6 @@
 import numpy as np
 import pandas as pd
+import pytest
 
 from tisiago.baseline.scan_score import score_shards
 
@@ -35,8 +36,5 @@ def test_score_shards_raises_on_incomplete_coverage(tmp_path):
         **{key: np.ones((2, 2), np.float16)},
     )  # src 5 never appears
     head = {"predict": lambda X: X[:, 0]}
-    try:
+    with pytest.raises(ValueError, match="covered"):
         score_shards(tmp_path, "*.npz", manifest, [key + ".npy"], head)
-        assert False, "expected coverage failure"
-    except ValueError as e:
-        assert "covered" in str(e)

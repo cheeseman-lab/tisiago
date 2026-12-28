@@ -9,6 +9,9 @@ description = "TIS prediction from sequence and RNA-seq: fine-tuned AlphaGenome 
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
+authors = [
+    { name = "Matteo Di Bernardo", email = "mdiberna@whitehead.mit.edu" },
+]
 dependencies = [
     "numpy>=2.0.0",
     "pandas>=2.0",
@@ -40,19 +43,39 @@ dev = [
     "ruff>=0.4.0",
 ]
 
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.8.0",
+]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/tisiago"]
 
 [tool.ruff]
 line-length = 100
+target-version = "py311"
+extend-exclude = [
+    "data",
+    "work",
+    "tmp",
+]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "D"]
+select = ["E", "F", "W", "I", "D", "B", "UP"]
 pydocstyle = { convention = "google" }
+isort = { known-first-party = ["tisiago"] }
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*.py" = ["D100", "D103"]
+"tests/**/*.py" = ["D100", "D103", "D104"]
+"scripts/**/*.py" = ["D100", "D103"]
+"benchmarks/**/*.py" = ["D100", "D103"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
 
 [tool.pytest.ini_options]
+addopts = "-q --tb=short --basetemp=./tmp/pytest --import-mode=importlib"
 testpaths = ["tests"]
-pythonpath = ["."]
+markers = ["slow: long-running or integration tests"]

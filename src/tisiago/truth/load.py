@@ -45,8 +45,23 @@ RELEASE_COLUMN_MAP = {
     "rep2_called": "rep2",
     "Imputed": "imputed",
 }
+TISATLAS_COLUMN_MAP = {
+    "condition": "condition",
+    "transcript_id": "transcript_id",
+    "gene": "gene",
+    "chrom": "chrom",
+    "strand": "strand",
+    "gpos": "gpos",
+    "tx_pos": "tx_pos",
+    "codon": "codon",
+    "rep1": "rep1",
+    "rep2": "rep2",
+    "pause": "pause",
+    "imputed": "imputed",
+}
 ANNOTATION_COLUMN_MAP = {
     "Tid": "transcript_id",
+    "transcript_id": "transcript_id",
     "chrom": "chrom",
     "strand": "strand",
     "exon_starts": "exon_starts",
@@ -55,7 +70,7 @@ ANNOTATION_COLUMN_MAP = {
     "cds_end": "cds_end",
 }
 _REQUIRED_INPUT = ("condition", "transcript_id", "chrom", "strand", "codon", "rep1", "rep2")
-_ANNOTATION = tuple(ANNOTATION_COLUMN_MAP.values())
+_ANNOTATION = tuple(dict.fromkeys(ANNOTATION_COLUMN_MAP.values()))
 
 
 def _read(source) -> pd.DataFrame:
@@ -69,8 +84,13 @@ def _read(source) -> pd.DataFrame:
 
 
 def _renamed(df: pd.DataFrame, column_map: dict[str, str]) -> pd.DataFrame:
-    present = {k: v for k, v in column_map.items() if k in df.columns}
-    return df.rename(columns=present)[list(present.values())]
+    present: dict[str, str] = {}
+    seen: set[str] = set()
+    for k, v in column_map.items():
+        if k in df.columns and v not in seen:
+            present[k] = v
+            seen.add(v)
+    return df[list(present)].rename(columns=present)
 
 
 def _as_boolean(values: pd.Series, name: str) -> pd.Series:
@@ -108,6 +128,8 @@ def load_truth(
     annotation_column_map: dict[str, str] | None = None,
     *,
     drop_imputed: bool = True,
+    exclude_sets: tuple[str, ...] | list[str] = (),
+    view_filter: str | None = None,
 ) -> pd.DataFrame:
     """Load the label pipeline's start table into the validated truth schema.
 
@@ -118,6 +140,8 @@ def load_truth(
         column_map: source -> truth column names (default :data:`RELEASE_COLUMN_MAP`).
         annotation_column_map: default :data:`ANNOTATION_COLUMN_MAP`.
         drop_imputed: drop rows flagged ``imputed`` (canonical starts added without a call).
+        exclude_sets: optional ``set`` labels (e.g. ``("public_train_only",)``) to drop on load.
+        view_filter: optional ``view`` label to select when ``view`` is present.
 
     Returns:
         DataFrame with :data:`TRUTH_COLUMNS`, validated by :func:`validate_truth`.
@@ -126,7 +150,17 @@ def load_truth(
         ValueError: missing columns, bad codons or strands, a ``tx_pos`` that disagrees with
             the annotation, or duplicate starts.
     """
-    df = _renamed(_read(source), RELEASE_COLUMN_MAP if column_map is None else column_map)
+    raw = _read(source)
+    if exclude_sets and "set" in raw.columns:
+        raw = raw[~raw["set"].astype(str).isin(set(exclude_sets))]
+    if view_filter is not None and "view" in raw.columns:
+        raw = raw[raw["view"].astype(str) == str(view_filter)]
+    if column_map is None:
+        is_tisatlas = {"condition", "gpos"} <= set(raw.columns)
+        cmap = TISATLAS_COLUMN_MAP if is_tisatlas else RELEASE_COLUMN_MAP
+    else:
+        cmap = column_map
+    df = _renamed(raw, cmap)
     missing = [c for c in _REQUIRED_INPUT if c not in df.columns]
     if "gpos" not in df.columns and "locus" not in df.columns:
         missing.append("gpos or locus")

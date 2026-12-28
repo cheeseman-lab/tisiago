@@ -8,11 +8,12 @@ hold up in a cell line the model never saw.
 
 | Line | What | Package |
 |---|---|---|
-| **tracks** | AlphaGenome fine-tuned on Ribo-seq, conditioned on the line's RNA-seq, held out one cell line at a time. The live model. | `tisiago.tracks` |
-| **calling** | Start calls from tracks: the caller-free score on the baseline's protocol, and (next) a native caller with a learned threshold. | `tisiago.calling` |
-| **truth** | The reproducible-start truth set from the label pipeline, tagged by codon class, region and pause. | `tisiago.truth` |
-| **baseline** | Frozen AlphaGenome embeddings + a logistic head, one label per codon. The comparator. | `tisiago.baseline` |
-| **floor** | One-hot codon / ±20 nt Kozak features + the same head. What every model must beat. | `tisiago.baseline` (arms `floor.*`) |
+| **tracks** | Promoted 1-bp cell-state-conditioned `(TIS, CHX)` GLM (`phase_conv` / `brownian_ratchet` + `cond_dipole` unbiased whole-transcriptome RNA-seq PCA + `position_wald`). Canonical config: `configs/tracks/spliced_flux_unbiased.yaml`. | `tisiago.tracks` |
+| **ingest** | `tisatlas` → `TxCache` ingestion (`handoff.py` for handoff bundles; `release_ingest.py` for direct `tisatlas_data/release/` discovery, strandedness verification, and leak-free unbiased PCA state). | `tisiago.tracks` (`handoff`, `release_ingest`) |
+| **calling & export** | Track-based start scorers (`track_score`, `start_scorer`), causal ISM panel, and exact 41-column `swissisoform_starts.parquet` synthetic start exporter. | `tisiago.calling` (`track_score`, `start_scorer`, `swissisoform_export`) |
+| **benchmarks** | Standalone community benchmark (`tisatlas-bench`) with frozen `val_chr7` and sealed `chr8`/`chr9` reference leaderboards (`TIS Transformer`, `TranslationAI`, `tisiago`). | `benchmarks/tisatlas_bench/` |
+| **truth** | Reproducible-start truth set and within-gene differential usage (`M2`), tagged by codon class, region, and pause. | `tisiago.truth` |
+| **baseline / floor** | Frozen AlphaGenome embeddings and 1-hot Kozak floor baselines. | `tisiago.baseline` |
 
 Plan and status: [`docs/PLAN.md`](docs/PLAN.md). Results: [`FINDINGS.md`](FINDINGS.md). What transfers to a
 new recipe: [`docs/PRINCIPLES.md`](docs/PRINCIPLES.md). Evaluation rules:
@@ -34,7 +35,8 @@ alphagenome-ft                   ->  AlphaGenome fine-tuning (tracks)
 conda create -n tisiago -c conda-forge python=3.11 uv pip -y
 eval "$(conda shell.bash hook)" && conda activate tisiago
 uv pip install -e ".[dev,extract,tracks]"
-python -m pytest                     # CPU suite; JAX model tests skip here
+ruff check . && ruff format --check .
+python -m pytest                     # CPU suite; JAX model tests skip cleanly via importorskip
 ```
 
 | Stage | Environment |

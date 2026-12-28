@@ -210,7 +210,7 @@ def test_window_rows_follow_nearest_centre_and_fill_rows_orients_values(tmp_path
     assert strands.tolist() == [1] * 150 + [-1] * 150
     plan = txcache.window_rows(windows, "chr7", positions)
     spans = owned_spans(windows)
-    for start, end, rows in plan:
+    for start, _end, rows in plan:
         k = windows.index[windows.start == start][0]
         lo, hi = spans[k]
         assert ((positions[rows] >= lo) & (positions[rows] < hi)).all()

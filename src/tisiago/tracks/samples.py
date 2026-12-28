@@ -68,8 +68,10 @@ def load_samples(atis_root: str | Path, bam_overrides: str | Path | None = None)
         unknown = sorted(set(table.sample_id) - set(samples.sample_id))
         if unknown:
             raise ValueError(f"unknown sample_id in {bam_overrides}: {unknown}")
-        new = dict(zip(table.sample_id, table.bam))
-        samples["bam"] = [Path(new.get(s, b)) for s, b in zip(samples.sample_id, samples.bam)]
+        new = dict(zip(table.sample_id, table.bam, strict=True))
+        samples["bam"] = [
+            Path(new.get(s, b)) for s, b in zip(samples.sample_id, samples.bam, strict=True)
+        ]
     expected = len(CONDITIONS) * len(LIBRARIES) * len(REPLICATES)
     if len(samples) != expected or samples.duplicated(["condition", "library", "rep"]).any():
         raise ValueError(f"expected {expected} unique condition/library/rep samples")
